@@ -1,0 +1,211 @@
+name: Build PonWrt XG-040G-MD
+
+on:
+  workflow_dispatch:
+    inputs:
+      usb_sfp_variant:
+        description: 'Also build the nokia_xg-040g-md-ubi-usb-sfp variant'
+        type: boolean
+        default: true
+      strict_package_check:
+        description: 'Fail the build if any optional package cannot be resolved'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-xg-040g-md
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build nokia_xg-040g-md
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-dl-an7581-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: |
+            ponwrt-dl-an7581-
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # luci-app-airoha-npu 的 Makefile 需要 include $(TOPDIR)/feeds/luci/luci.mk
+          test -f feeds/luci/luci.mk || { echo "feeds/luci/luci.mk missing"; exit 1; }
+
+      - name: Add luci-app-airoha-npu
+        run: |
+          # 作者官方方式：clone 到 package/ 目录（不是 feed）。
+          # Makefile 里显式写了 LUCI_NAME:=luci-app-airoha-npu，
+          # 所以 clone 成什么目录名都不会让包名对不上。
+          rm -rf package/luci-app-airoha-npu
+          git clone --depth 1 \
+            https://github.com/Enceka/luci-app-airoha-npu.git \
+            package/luci-app-airoha-npu \
+            || git clone --depth 1 \
+              https://ghfast.top/https://github.com/Enceka/luci-app-airoha-npu.git \
+              package/luci-app-airoha-npu
+          test -f package/luci-app-airoha-npu/Makefile
+          grep -q 'LUCI_DEPENDS' package/luci-app-airoha-npu/Makefile
+
+      - name: Select device and preinstalled packages
+        run: |
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' > .config.ci
+          ./scripts/kconfig.pl + + \
+            "configs/an7581.config" \
+            configs/release.config .config.ci > .config
+
+          # ---------- 1) 机型筛选：先把 an7581 全部设备取消勾选 ----------
+          sed -ri 's/^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_(.+)=(y|m)$/X\1X/' .config
+          sed -ri 's/^X(.+)X$/# CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_\1 is not set/' .config
+
+          PROFILES="nokia_xg-040g-md-ubi"
+          if [ "${{ inputs.usb_sfp_variant }}" = "true" ]; then
+            PROFILES="$PROFILES nokia_xg-040g-md-ubi-usb-sfp"
+          fi
+          for p in $PROFILES; do
+            sed -ri "s@^# CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_${p} is not set@CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_${p}=y@" .config
+          done
+
+          echo '--- selected devices ---'
+          grep '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config
+          EXPECTED=$(echo $PROFILES | wc -w)
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config)" = "$EXPECTED"
+
+          # ---------- 2) 预装包 ----------
+          cat >> .config <<'CFGEOF'
+          # WireGuard
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+          CONFIG_PACKAGE_luci-app-wireguard=y
+          CONFIG_PACKAGE_luci-i18n-wireguard-zh-cn=y
+
+          # ddns-go
+          CONFIG_PACKAGE_ddns-go=y
+          CONFIG_PACKAGE_luci-app-ddns-go=y
+          CONFIG_PACKAGE_luci-i18n-ddns-go-zh-cn=y
+
+          # FileBrowser
+          CONFIG_PACKAGE_filebrowser=y
+          CONFIG_PACKAGE_luci-app-filebrowser=y
+
+          # rtp2httpd (IPTV RTP/UDP -> HTTP)
+          CONFIG_PACKAGE_rtp2httpd=y
+          CONFIG_PACKAGE_luci-app-rtp2httpd=y
+          CONFIG_PACKAGE_luci-i18n-rtp2httpd-zh-cn=y
+
+          # Python3 (gdctiptv.py 只用标准库，无 pip 第三方依赖)
+          CONFIG_PACKAGE_python3=y
+          CONFIG_PACKAGE_python3-pip=y
+          CONFIG_PACKAGE_python3-openssl=y
+          CONFIG_PACKAGE_ca-bundle=y
+
+          # Airoha SoC / NPU status panel
+          CONFIG_PACKAGE_luci-app-airoha-npu=y
+          CONFIG_PACKAGE_luci-i18n-airoha-npu-zh-cn=y
+          CONFIG_PACKAGE_jsonfilter=y
+
+          # luci-app-airoha-npu 两个功能开关：
+          #   Frame Engine 寄存器与 PLL 超频 -> 需要 busybox devmem（默认关闭）
+          #   PPE 硬件流表与同 BSS 计数     -> 需要 kernel debugfs
+          CONFIG_BUSYBOX_CONFIG_DEVMEM=y
+          CONFIG_KERNEL_DEBUG_FS=y
+          CFGEOF
+
+          make defconfig
+
+      - name: Verify preselected packages resolved
+        run: |
+          CRITICAL='CONFIG_PACKAGE_luci-app-airoha-npu CONFIG_PACKAGE_wireguard-tools CONFIG_PACKAGE_kmod-wireguard CONFIG_PACKAGE_python3 CONFIG_BUSYBOX_CONFIG_DEVMEM CONFIG_KERNEL_DEBUG_FS'
+          OPTIONAL='CONFIG_PACKAGE_luci-i18n-airoha-npu-zh-cn CONFIG_PACKAGE_luci-proto-wireguard CONFIG_PACKAGE_luci-app-wireguard CONFIG_PACKAGE_luci-i18n-wireguard-zh-cn CONFIG_PACKAGE_ddns-go CONFIG_PACKAGE_luci-app-ddns-go CONFIG_PACKAGE_luci-i18n-ddns-go-zh-cn CONFIG_PACKAGE_filebrowser CONFIG_PACKAGE_luci-app-filebrowser CONFIG_PACKAGE_rtp2httpd CONFIG_PACKAGE_luci-app-rtp2httpd CONFIG_PACKAGE_luci-i18n-rtp2httpd-zh-cn CONFIG_PACKAGE_jsonfilter CONFIG_PACKAGE_python3-pip CONFIG_PACKAGE_python3-openssl CONFIG_PACKAGE_ca-bundle'
+
+          missing_critical=''
+          missing_optional=''
+          for s in $CRITICAL; do
+            if grep -q "^${s}=y$" .config; then
+              printf 'OK   %s\n' "$s"
+            else
+              printf 'MISS %s\n' "$s"
+              missing_critical="$missing_critical $s"
+            fi
+          done
+          echo '--- optional ---'
+          for s in $OPTIONAL; do
+            if grep -q "^${s}=y$" .config; then
+              printf 'OK   %s\n' "$s"
+            else
+              printf 'MISS %s\n' "$s"
+              missing_optional="$missing_optional $s"
+            fi
+          done
+
+          if [ -n "$missing_critical" ]; then
+            echo "critical packages not resolved:$missing_critical"
+            exit 1
+          fi
+          if [ -n "$missing_optional" ]; then
+            echo "optional packages not resolved:$missing_optional"
+            if [ "${{ inputs.strict_package_check }}" = "true" ]; then
+              exit 1
+            fi
+            echo "continuing with the packages that did resolve"
+          fi
+
+      - name: Cache compiler output
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ponwrt-ccache-an7581-${{ github.sha }}
+          restore-keys: |
+            ponwrt-ccache-an7581-
+
+      - name: Download sources
+        run: make download -j"$(nproc)"
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Show output
+        run: ls -lh bin/targets/airoha/an7581/
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-nokia-xg-040g-md
+          path: bin/targets/airoha/an7581/*nokia_xg-040g-md*
+          if-no-files-found: error
+          retention-days: 7
