@@ -130,7 +130,6 @@ jobs:
 
           # Python3 (gdctiptv.py 只用标准库，无 pip 第三方依赖)
           CONFIG_PACKAGE_python3=y
-          CONFIG_PACKAGE_python3-pip=y
           CONFIG_PACKAGE_python3-openssl=y
           CONFIG_PACKAGE_ca-bundle=y
 
